@@ -9,6 +9,7 @@ interface RawRow {
   Section?: string;
   Priority?: string;
   Type?: string;
+  Duration?: string | number;
   [key: string]: any;
 }
 
@@ -19,9 +20,9 @@ const parseTime = (timeStr: string | number): { sec: number; display: string } =
     const totalSeconds = Math.round(timeStr * 86400);
     const m = Math.floor(totalSeconds / 60);
     const s = totalSeconds % 60;
-    return { 
-      sec: totalSeconds, 
-      display: `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}` 
+    return {
+      sec: totalSeconds,
+      display: `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`
     };
   }
 
@@ -47,8 +48,21 @@ const parseTime = (timeStr: string | number): { sec: number; display: string } =
       }
     }
   }
-  
+
   return { sec: 0, display: '00:00' };
+};
+
+const formatDuration = (sec?: number): string => {
+  const safeSec = Math.max(0, sec || 0);
+  const m = Math.floor(safeSec / 60);
+  const s = safeSec % 60;
+  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+};
+
+const hasValue = (value: unknown): boolean => {
+  if (value === null || value === undefined) return false;
+  if (typeof value === 'string') return value.trim().length > 0;
+  return true;
 };
 
 export const parseExcel = async (file: File): Promise<{ show: Show; songs: Song[]; cues: Cue[] }> => {
@@ -68,6 +82,7 @@ export const parseExcel = async (file: File): Promise<{ show: Show; songs: Song[
   };
 
   const songsMap = new Map<string, Song>();
+  const importedDurationMap = new Map<string, number>();
   const cues: Cue[] = [];
 
   let songOrder = 1;
@@ -90,10 +105,19 @@ export const parseExcel = async (file: File): Promise<{ show: Show; songs: Song[
     }
     const song = songsMap.get(songTitle)!;
 
+    const rawDuration = row.Duration || row['時間長度'] || row['長度'];
+    if (hasValue(rawDuration)) {
+      const parsedDuration = parseTime(rawDuration as string | number).sec;
+      if (!Number.isNaN(parsedDuration) && parsedDuration >= 0) {
+        const current = importedDurationMap.get(song.id) || 0;
+        importedDurationMap.set(song.id, Math.max(current, parsedDuration));
+      }
+    }
+
     // Parse Cue
     const timeRaw = row.Time || row['時間'] || '00:00';
     const { sec, display } = parseTime(timeRaw);
-    
+
     // Parse Priority
     let priority = CuePriority.Info;
     const pRaw = (row.Priority || row['優先級'] || '').toLowerCase();
@@ -120,11 +144,16 @@ export const parseExcel = async (file: File): Promise<{ show: Show; songs: Song[
     });
   });
 
-  // Calculate durations roughly by last cue
+  // Prefer imported duration from Excel; fallback to last cue time + 10s buffer.
   const songs = Array.from(songsMap.values()).map(song => {
+    const importedDuration = importedDurationMap.get(song.id);
+    if (importedDuration !== undefined) {
+      return { ...song, durationSec: importedDuration };
+    }
+
     const songCues = cues.filter(c => c.songId === song.id);
     const lastCueTime = Math.max(...songCues.map(c => c.timeSec), 0);
-    return { ...song, durationSec: lastCueTime + 10 }; // Buffer
+    return { ...song, durationSec: lastCueTime + 10 };
   });
 
   return { show, songs, cues };
@@ -132,11 +161,11 @@ export const parseExcel = async (file: File): Promise<{ show: Show; songs: Song[
 
 export const exportToExcel = (show: Show, songs: Song[], allCues: Cue[]) => {
   const rows: any[] = [];
-  
+
   // Sort songs by order
   const sortedSongs = [...songs].sort((a, b) => a.order - b.order);
   const songIds = new Set(sortedSongs.map(s => s.id));
-  
+
   // Filter relevant cues
   const relevantCues = allCues.filter(c => songIds.has(c.songId));
 
@@ -149,6 +178,7 @@ export const exportToExcel = (show: Show, songs: Song[], allCues: Cue[]) => {
       // Add a placeholder row for songs without cues
       rows.push({
         'Song': song.title,
+        'Duration': formatDuration(song.durationSec),
         'Time': '00:00',
         'Dept': 'Info',
         'Content': '(No Cues)',
@@ -161,6 +191,7 @@ export const exportToExcel = (show: Show, songs: Song[], allCues: Cue[]) => {
       songCues.forEach(cue => {
         rows.push({
           'Song': song.title,
+          'Duration': formatDuration(song.durationSec),
           'Time': cue.timeDisplay,
           'Dept': cue.dept,
           'Content': cue.content,
@@ -178,6 +209,7 @@ export const exportToExcel = (show: Show, songs: Song[], allCues: Cue[]) => {
   // Set column widths
   const wscols = [
     { wch: 30 }, // Song
+    { wch: 12 }, // Duration
     { wch: 10 }, // Time
     { wch: 15 }, // Dept
     { wch: 40 }, // Content
@@ -189,8 +221,8 @@ export const exportToExcel = (show: Show, songs: Song[], allCues: Cue[]) => {
   worksheet['!cols'] = wscols;
 
   const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, "CueSheet");
-  
+  XLSX.utils.book_append_sheet(workbook, worksheet, 'CueSheet');
+
   const safeName = show.name.replace(/[^a-z0-9\u4e00-\u9fa5]/gi, '_').substring(0, 30);
   XLSX.writeFile(workbook, `${safeName}_CueList.xlsx`);
 };
